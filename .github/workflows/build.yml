@@ -1,0 +1,47 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # only used by the release step on tags
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Open Watcom 1.9
+        uses: open-watcom/setup-watcom@v1
+        with:
+          version: "1.9"
+          target: dos
+
+      - name: Build RSHELL.EXE
+        run: ./build.sh
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp build/rshell.exe dist/RSHELL.EXE
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rshell
+          path: dist/
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/RSHELL.EXE \
+            --title "RSHELL ${GITHUB_REF_NAME#v}" --generate-notes \
+            --notes "RSHELL.EXE includes mTCP by Michael B. Brutman (GPL v3: https://github.com/mbbrutman/mTCP/blob/master/LICENSE). Source for both is in this repository and its mTCP submodule."
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""rsh-screen - drive a full-screen DOS program through RSHELL and print what
+the client's terminal would show (rendered with pyte: pip install pyte).
+
+  rsh-screen 'edit' 'quiet 6' 'keys \\x1b' 'keys hello' 'wait 2' 'keys \\x1bf' 'wait 2' 'keys x' 'keys n'
+
+Steps:
+  wait N     read for N seconds, then print the screen
+  quiet N    read for N seconds
+  keys X     send X (Python escapes: \\x1bf is Alt+F, \\x1b[1;2C Shift+Right, \\r Enter)
+  rows A-B   only print rows A..B from now on
+  kill       send telnet ABORT (RSHELL ends the running program)
+A line of ^ under a row marks cells whose colors differ from the rest of the
+row (menu highlights, selections). If no DOS prompt has come back at the end,
+ABORT is sent so that nothing is left running on the DOS machine.
+Host/port: RSH_HOST / RSH_PORT (default 192.168.2.202:2000).
+"""
+import os
+import re
+import socket
+import sys
+import time
+
+import pyte
+
+HOST = os.environ.get("RSH_HOST", "192.168.2.202")
+PORT = int(os.environ.get("RSH_PORT", "2000"))
+if len(sys.argv) < 2:
+    sys.exit(__doc__.strip())
+cmd, steps = sys.argv[1], sys.argv[2:]
+
+screen = pyte.Screen(80, 25)
+stream = pyte.ByteStream(screen)
+deadline = time.time() + 30
+while True:
+    try:
+        s = socket.create_connection((HOST, PORT), timeout=2)
+        break
+    except OSError as e:
+        if time.time() > deadline:
+            sys.exit(f"rsh-screen: cannot connect to {HOST}:{PORT}: {e}")
+        time.sleep(1)
+s.settimeout(0.2)
+t0 = time.time()
+total = 0
+tail = b""
+rows = (0, 24)
+screen_mode = False
+
+
+def strip_telnet(data):
+    """Drop option negotiation; WILL/WONT ECHO says whether screen mode is on."""
+    global screen_mode
+    out = bytearray()
+    i = 0
+    while i < len(data):
+        if data[i] == 255 and i + 2 < len(data) and data[i + 1] in (251, 252, 253, 254):
+            if data[i + 2] == 1:
+                screen_mode = data[i + 1] == 251
+            i += 3
+            continue
+        out.append(data[i])
+        i += 1
+    return bytes(out)
+
+
+def pump(seconds):
+    global total, tail
+    end = time.time() + seconds
+    while time.time() < end:
+        try:
+            d = s.recv(65536)
+        except socket.timeout:
+            continue
+        if not d:
+            print("<connection closed>")
+            return
+        total += len(d)
+        tail = (tail + d)[-200:]
+        stream.feed(strip_telnet(d))
+
+
+def show(label):
+    print(f"--- {label}  (t={time.time() - t0:.1f}s, {total} bytes, cursor {screen.cursor.y},{screen.cursor.x}, "
+          f"screen mode {'on' if screen_mode else 'off'})")
+    for y, line in enumerate(screen.display):
+        if not rows[0] <= y <= rows[1]:
+            continue
+        print(f"{y:2}|{line.rstrip()}")
+        cells = [screen.buffer[y][x] for x in range(80)]
+        colors = [(c.fg, c.bg, c.reverse) for c in cells]
+        usual = max(set(colors), key=colors.count)
+        marks = "".join("^" if col != usual else " " for col in colors).rstrip()
+        if marks and len(marks.replace(" ", "")) < 60:
+            print(f"  |{marks}")
+
+
+pump(1.5)
+s.sendall(cmd.encode() + b"\r\n")
+try:
+    for st in steps:
+        if st.startswith("wait "):
+            pump(float(st[5:]))
+            show(st)
+        elif st.startswith("quiet "):
+            pump(float(st[6:]))
+        elif st.startswith("keys "):
+            k = st[5:].encode().decode("unicode_escape").encode("latin-1")
+            s.sendall(k)
+            print(f">>> keys {k!r}")
+        elif st.startswith("rows "):
+            a, b = st[5:].split("-")
+            rows = (int(a), int(b))
+        elif st == "kill":
+            s.sendall(b"\xff\xee")
+            print(">>> ABORT")
+        else:
+            print(f"rsh-screen: unknown step {st!r}", file=sys.stderr)
+finally:
+    pump(1.0)
+    if screen_mode or not re.search(rb"[A-Z]:\\[^\r\n>]*>\s*$", tail):
+        print("!!! no DOS prompt at the end: sending ABORT to end the program")
+        s.sendall(b"\xff\xee")
+        pump(4)
+    try:
+        s.sendall(b"exit\r\n")
+    except OSError:
+        pass
+    s.close()

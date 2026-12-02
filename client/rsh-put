@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""rsh-put - upload a file to the DOS machine through RSHELL's *recv.
+
+  rsh-put build/rshell.exe 'C:\\MTCP\\RSHELL.EXE'
+
+The remote name may be relative to RSHELL's current directory. The upload
+goes to a temp file and replaces the target only when complete. Updating
+RSHELL.EXE itself is fine; restart RSHELL afterwards to run the new copy.
+Host/port: RSH_HOST / RSH_PORT (default 192.168.2.202:2000).
+"""
+import os
+import re
+import socket
+import sys
+import time
+
+HOST = os.environ.get("RSH_HOST", "192.168.2.202")
+PORT = int(os.environ.get("RSH_PORT", "2000"))
+PROMPT = re.compile(rb"[A-Z]:\\[^\r\n>]*>$")
+
+if len(sys.argv) != 3:
+    print(__doc__.strip(), file=sys.stderr)
+    sys.exit(2)
+local, remote = sys.argv[1], sys.argv[2]
+data = open(local, "rb").read()
+
+deadline = time.time() + float(os.environ.get("RSH_CONNECT_WAIT", "30"))
+while True:
+    try:
+        s = socket.create_connection((HOST, PORT), timeout=2)
+        break
+    except (ConnectionRefusedError, socket.timeout) as e:
+        if time.time() > deadline:
+            sys.exit(f"rsh-put: cannot connect to {HOST}:{PORT}: {e}")
+        time.sleep(1)
+s.settimeout(0.2)
+
+
+def read_until(pattern, limit):
+    buf = b""
+    end = time.time() + limit
+    while time.time() < end:
+        try:
+            d = s.recv(4096)
+        except socket.timeout:
+            continue
+        if not d:
+            break
+        buf += d
+        if re.search(pattern, buf):
+            return buf
+    return None
+
+
+if read_until(PROMPT, 10) is None:
+    sys.exit("rsh-put: no prompt from RSHELL")
+
+s.sendall(f"*recv {remote} {len(data)}\r\n".encode("cp437"))
+r = read_until(rb"READY\r\n|RSHELL: [^\r\n]*\r\n|usage[^\r\n]*\r\n", 10)
+if r is None or b"READY" not in r:
+    sys.exit(f"rsh-put: {r.decode('cp437').strip() if r else 'no answer to *recv'}")
+
+t0 = time.time()
+s.settimeout(30)
+s.sendall(data)
+s.settimeout(0.2)
+r = read_until(rb"(OK [^\r\n]*|RSHELL: [^\r\n]*)\r\n", 120)
+elapsed = time.time() - t0
+result = r.decode("cp437") if r else ""
+m = re.search(r"OK (\d+) bytes sum ([0-9A-F]{4})", result)
+want = sum(data) & 0xFFFF
+rc = 0
+if m and int(m.group(1)) == len(data) and int(m.group(2), 16) == want:
+    print(f"rsh-put: {local} -> {remote}: {len(data)} bytes in {elapsed:.1f}s, checksum {want:04X} OK")
+else:
+    print(f"rsh-put: upload FAILED: {result.strip() or 'no reply'} (expected {len(data)} bytes sum {want:04X})",
+          file=sys.stderr)
+    rc = 1
+read_until(PROMPT, 5)
+try:
+    s.sendall(b"exit\r\n")
+except OSError:
+    pass
+s.close()
+sys.exit(rc)

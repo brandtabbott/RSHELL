@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""rsh - run commands on the DOS machine through RSHELL and print the output.
+
+  rsh 'ver' 'dir /w' 'cd \\games'      run each command, print its output
+  rsh -t 120 'some slow command'      per-command timeout in seconds (default 60);
+                                      a command still running then is ended
+  rsh -k 'pause' '\\r'                 -k: after a command, the next arg is sent
+                                      as raw keystrokes (\\r Enter, \\x03 Ctrl-C)
+  rsh -i                              interactive session: type commands at the
+                                      DOS prompt; full-screen programs (edit,
+                                      qbasic, ...) are mirrored. Ctrl-] asks:
+                                      k ends the DOS program, q disconnects
+
+Host/port default to 192.168.2.202:2000 (override with RSH_HOST / RSH_PORT).
+Output is CP437 decoded, CRs stripped. Exit code 1 if the connection fails or
+a command times out without returning to the prompt.
+"""
+import os
+import re
+import socket
+import sys
+import time
+
+HOST = os.environ.get("RSH_HOST", "192.168.2.202")
+PORT = int(os.environ.get("RSH_PORT", "2000"))
+PROMPT = re.compile(rb"(\r\n)?[A-Z]:\\[^\r\n>]*>$")
+
+args = sys.argv[1:]
+timeout = 60.0
+keys_mode = False
+interactive = False
+if args[:1] == ["-i"]:
+    interactive, args = True, args[1:]
+if args[:1] == ["-t"]:
+    timeout, args = float(args[1]), args[2:]
+if args[:1] == ["-k"]:
+    keys_mode, args = True, args[1:]
+if not args and not interactive:
+    print(__doc__.strip(), file=sys.stderr)
+    sys.exit(2)
+
+# RSHELL serves one client at a time and takes a few seconds to start
+# listening again after a disconnect, so retry refused connections briefly.
+deadline = time.time() + float(os.environ.get("RSH_CONNECT_WAIT", "30"))
+while True:
+    try:
+        # Short timeout: the link to the DOS box drops ~2% of packets, and a
+        # fresh attempt beats the kernel's 1-2-4 s SYN backoff.
+        s = socket.create_connection((HOST, PORT), timeout=2)
+        break
+    except (ConnectionRefusedError, socket.timeout) as e:
+        # Refused: RSHELL is between clients. Timed out: it is still closing
+        # the previous connection and not answering SYNs yet. Both clear up.
+        if time.time() > deadline:
+            print(f"rsh: cannot connect to {HOST}:{PORT}: {e} (is RSHELL running?)", file=sys.stderr)
+            sys.exit(1)
+        time.sleep(1)
+    except OSError as e:
+        print(f"rsh: cannot connect to {HOST}:{PORT}: {e} (is RSHELL running?)", file=sys.stderr)
+        sys.exit(1)
+s.settimeout(0.2)
+
+
+def interactive_session():
+    """Telnet-like: cooked line mode until RSHELL offers WILL ECHO (screen
+    mode), then raw keys and a pass-through UTF-8 screen until WONT ECHO."""
+    import select
+    import signal
+    import termios
+    import tty
+
+    IAC, WILL, WONT, DO, DONT, SB, SE = 255, 251, 252, 253, 254, 250, 240
+    ABORT = 238                           # RSHELL ends the running program
+    AYT = 246                             # RSHELL sends the whole screen again
+    ECHO = 1
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    out = sys.stdout.buffer
+    state = {"raw": False, "iac": 0, "verb": 0}
+
+    def set_raw(on):
+        if on and not state["raw"]:
+            tty.setraw(fd)
+            cols, rows = os.get_terminal_size()
+            if cols < 80 or rows < 25:
+                out.write(f"\r\n[rsh: terminal is {cols}x{rows}; DOS screens need 80x25]\r\n".encode())
+        elif not on and state["raw"]:
+            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        state["raw"] = on
+
+    def on_sigint(signum, frame):        # Ctrl-C in line mode -> DOS Ctrl-C
+        s.sendall(b"\x03")
+    signal.signal(signal.SIGINT, on_sigint)
+
+    def feed(data):
+        text = bytearray()
+        for b in data:
+            st = state["iac"]
+            if st == 0:
+                if b == IAC:
+                    state["iac"] = 1
+                else:
+                    text.append(b)
+            elif st == 1:                 # after IAC
+                if b in (WILL, WONT, DO, DONT):
+                    state["verb"], state["iac"] = b, 2
+                elif b == SB:
+                    state["iac"] = 3
+                else:
+                    if b == IAC:
+                        text.append(IAC)
+                    state["iac"] = 0
+            elif st == 2:                 # option byte
+                state["iac"] = 0
+                if b == ECHO and state["verb"] in (WILL, WONT):
+                    flush(text)
+                    text = bytearray()
+                    set_raw(state["verb"] == WILL)
+            elif st == 3:                 # subnegotiation
+                if b == SE:
+                    state["iac"] = 0
+        flush(text)
+
+    def flush(text):
+        if not text:
+            return
+        if state["raw"]:
+            out.write(bytes(text))        # screen mode: already UTF-8
+        else:
+            out.write(bytes(text).decode("cp437").replace("\r", "").encode())
+        out.flush()
+
+    s.setblocking(False)
+    try:
+        while True:
+            r, _, _ = select.select([s, fd], [], [])
+            if s in r:
+                try:
+                    data = s.recv(65536)
+                except BlockingIOError:
+                    data = None
+                if data == b"":
+                    break
+                if data:
+                    feed(data)
+            if fd in r:
+                data = os.read(fd, 1024)
+                if state["raw"]:
+                    if b"\x1d" in data:   # Ctrl-]
+                        out.write(b"\x1b7\x1b[25;1H\x1b[0;7m rsh: k = end the DOS program, "
+                                  b"q = disconnect, any other key = carry on \x1b[0m")
+                        out.flush()
+                        choice = os.read(fd, 1)
+                        out.write(b"\x1b[25;1H\x1b[2K\x1b8")
+                        out.flush()
+                        if choice in (b"q", b"Q"):
+                            break
+                        if choice in (b"k", b"K"):
+                            s.sendall(bytes([IAC, ABORT]))
+                        else:
+                            s.sendall(bytes([IAC, AYT]))    # redraw what the prompt covered
+                        continue
+                    s.sendall(data)
+                else:
+                    if not data:          # Ctrl-D
+                        s.sendall(b"exit\r\n")
+                        break
+                    s.sendall(data.replace(b"\n", b"\r\n"))
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        if state["raw"]:
+            out.write(b"\x1b[0m\x1b[?25h\x1b[?1049l")
+        out.write(b"\r\n")
+        out.flush()
+        s.close()
+
+
+if interactive:
+    interactive_session()
+    sys.exit(0)
+
+
+closed = False
+
+
+def read_until_prompt(limit):
+    """Return (output, prompt) once the DOS prompt shows up, else (output, None)."""
+    global closed
+    buf = b""
+    end = time.time() + limit
+    while time.time() < end:
+        try:
+            data = s.recv(4096)
+        except socket.timeout:
+            continue
+        if not data:
+            closed = True
+            break
+        buf += data
+        m = PROMPT.search(buf)
+        if m:
+            return buf[:m.start()], m.group(0).strip()
+    return buf, None
+
+
+def show(raw):
+    text = raw.decode("cp437").replace("\r", "")
+    text = text.strip("\n")
+    if text:
+        print(text)
+
+
+_, prompt = read_until_prompt(10)   # banner
+if prompt is None:
+    print("rsh: no prompt from RSHELL", file=sys.stderr)
+    sys.exit(1)
+
+rc = 0
+i = 0
+while i < len(args):
+    cmd = args[i]
+    print(f"{prompt.decode('cp437')}{cmd}")
+    s.sendall(cmd.encode("cp437") + b"\r\n")
+    if keys_mode and i + 1 < len(args):
+        time.sleep(1.0)
+        keys = args[i + 1].encode().decode("unicode_escape").encode("latin-1")
+        s.sendall(keys)
+        i += 1
+    out, new_prompt = read_until_prompt(timeout)
+    show(out)
+    if new_prompt is None:
+        if closed and cmd.strip().lower() in ("*restart", "exit", "logout"):
+            break
+        if closed:
+            print(f"rsh: connection closed during '{cmd}'", file=sys.stderr)
+        else:
+            # Leave RSHELL usable: telnet ABORT ends the running program.
+            print(f"rsh: '{cmd}' did not return to the prompt within {timeout:.0f}s; ending it",
+                  file=sys.stderr)
+            s.sendall(b"\xff\xee")
+            out, new_prompt = read_until_prompt(15)
+            show(out)
+            if new_prompt is None:
+                print("rsh: it is still running (RSHELL older than 0.7, or the program is stuck "
+                      "with interrupts off)", file=sys.stderr)
+        rc = 1
+        break
+    prompt = new_prompt
+    i += 1
+
+try:
+    s.sendall(b"exit\r\n")
+except OSError:
+    pass
+s.close()
+sys.exit(rc)
